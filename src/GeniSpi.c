@@ -203,7 +203,9 @@ static int wait_bit(struct geni_spi *s, uint32_t bit) {
             wr(s, SE_GENI_M_IRQ_CLEAR, st);
             return 0;
         }
-        if (s->se.delay_us) s->se.delay_us(s->se.ctx, 1);
+        /* Release the CPU periodically instead of spinning on MMIO. */
+        if ((n & 0x3FU) == 0U && s->se.delay_us)
+            s->se.delay_us(s->se.ctx, 1000);
     }
     return GENI_ERR_TIMEOUT;
 }
@@ -266,7 +268,8 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
         if (rs & GENI_DMA_DONE) rx_done = 1;
         if (ms & GENI_M_CMD_DONE) cmd_done = 1;
         if (tx_done && rx_done && (cmd_done || !(rd(s, SE_GENI_STATUS) & GENI_STATUS_M_ACTIVE))) { status = 0; break; }
-        if (s->se.delay_us) s->se.delay_us(s->se.ctx, 1);
+        if ((n & 0x3FU) == 0U && s->se.delay_us)
+            s->se.delay_us(s->se.ctx, 1000);
     }
     s->last_tx_in = tx ? rd(s, SE_DMA_TX_LEN_IN) : 0;
     s->last_rx_in = rx ? rd(s, SE_DMA_RX_LEN_IN) : 0;
@@ -318,7 +321,8 @@ int geni_spi_transfer(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size_t
     for (unsigned n = 0; n < s->poll_limit; n++) {
         uint32_t st = rd(s, SE_GENI_M_IRQ_STATUS);
         if (!st) {
-            if (s->se.delay_us) s->se.delay_us(s->se.ctx, 1);
+            if ((n & 0x3FU) == 0U && s->se.delay_us)
+                s->se.delay_us(s->se.ctx, 1000);
             continue;
         }
         wr(s, SE_GENI_M_IRQ_CLEAR, st);

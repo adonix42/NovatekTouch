@@ -26,6 +26,16 @@
 #define NVT_WRAPPER_SIZE        0x2000U
 #define NVT_FIRMWARE_TAG        0x46544E57U
 
+/* The controller has no idle timeout: after the first touch it streams THP
+ * frames at ~121 Hz until the host sends the doze command.  Once the touch
+ * core has no active/held slots for this many frames (~1 s at 121 Hz), send
+ * cmd 0x01 0x02 (the same command the firmware bring-up uses) and let the IC
+ * wake by itself on the next touch. */
+#define NVT_IDLE_DOZE_FRAMES              120U
+#define NVT_STATS_LOG_TICKS               30U
+#define NVT_IRQSTORM_IRQ_THRESHOLD        2000U
+#define NVT_IRQSTORM_FRAME_THRESHOLD      10U
+
 #define NVT_VENDOR_ID           0x0603U
 #define NVT_PRODUCT_ID          0x3653U
 #define NVT_REPORT_ID_TOUCH     0x01U
@@ -151,6 +161,13 @@ typedef struct _NVT_DEV_EXT {
     uint8_t       *frame_buf;
     int16_t       *matrix_buf;
     unsigned       last_counter;
+    ULONG          idle_frames;
+    ULONG          idle_doze_count;
+    BOOLEAN        touch_seen;
+    BOOLEAN        dozed;
+    ULONG          dup_drained_count;
+    BOOLEAN        dup_drained;
+    ULONG          wd_stats_ticks;
     unsigned       diag_frames;
     int            prev_count;
     NVT_HID_CONTACT prev_contacts[NVT_MAX_REPORT_CONTACTS];
@@ -193,7 +210,13 @@ static void nvt_reg_write(void *ctx, unsigned offset, uint32_t value) {
 
 static void nvt_win_delay_us(void *ctx, unsigned us) {
     (void)ctx;
-    KeStallExecutionProcessor(us);
+    if (us >= 1000U) {
+        LARGE_INTEGER interval;
+        interval.QuadPart = -(LONGLONG)us * 10LL; /* microseconds -> 100 ns units */
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+    } else {
+        KeStallExecutionProcessor(us);
+    }
 }
 
 static int nvt_win_spi_xfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len) {
@@ -361,6 +384,57 @@ static void nvt_append_hex32(char *dst, size_t *pos, size_t cap, uint32_t v) {
     }
 }
 
+static void NvtLogStats(NVT_DEV_EXT *ext) {
+    char line[224];
+    size_t pos = 0;
+    nvt_append_str(line, &pos, sizeof(line), "NvtStats irq=");
+    nvt_append_i32(line, &pos, sizeof(line), (int)__atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED));
+    nvt_append_str(line, &pos, sizeof(line), " frm=");
+    nvt_append_i32(line, &pos, sizeof(line), (int)__atomic_load_n(&ext->frame_count, __ATOMIC_RELAXED));
+    nvt_append_str(line, &pos, sizeof(line), " err=");
+    nvt_append_i32(line, &pos, sizeof(line), (int)__atomic_load_n(&ext->spi_err_count, __ATOMIC_RELAXED));
+    nvt_append_str(line, &pos, sizeof(line), " idle=");
+    nvt_append_i32(line, &pos, sizeof(line), (int)ext->idle_frames);
+    nvt_append_str(line, &pos, sizeof(line), " doze=");
+    nvt_append_i32(line, &pos, sizeof(line), (int)ext->idle_doze_count);
+    nvt_append_str(line, &pos, sizeof(line), " dozed=");
+    nvt_append_i32(line, &pos, sizeof(line), ext->dozed ? 1 : 0);
+    nvt_append_str(line, &pos, sizeof(line), " dup=");
+    nvt_append_i32(line, &pos, sizeof(line), (int)ext->dup_drained_count);
+    nvt_append_str(line, &pos, sizeof(line), "\r\n");
+    line[pos] = 0;
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_touch.log", line);
+}
+
+static BOOLEAN NvtHasHeldContacts(NVT_DEV_EXT *ext) {
+    if (!ext->core)
+        return FALSE;
+    for (unsigned s = 0; s < NVT_SLOTS; ++s) {
+        if (ext->core->slots[s].active)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* No touch for ~1 s: send the same "enter doze" command that firmware init
+ * uses.  Do NOT write 0x113718=120 here; that makes the chip emit one frame
+ * per doze period instead of staying quiet.  The IC wakes by itself on the
+ * next touch (the next IRQ makes NvtReadFrame clear dozed). */
+static void NvtIdleDozeTick(NVT_DEV_EXT *ext) {
+    if (!ext->touch_seen)
+        return;
+    if (__atomic_load_n(&ext->in_d3, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE))
+        return;
+    if (++ext->idle_frames < NVT_IDLE_DOZE_FRAMES)
+        return;
+    ext->idle_frames = 0U;
+    if (nvt_set_custom_cmd(&ext->chip, 0x01, 0x02) == 0) {
+        ext->dozed = TRUE;
+        ext->idle_doze_count++;
+    }
+}
+
 static VOID NvtReadFrame(NVT_DEV_EXT *ext) {
     uint8_t peek[NVT_THP_PEEK_LEN];
     if (nvt_peek_frame_header(&ext->chip, peek) != 0) {
@@ -383,7 +457,26 @@ static VOID NvtReadFrame(NVT_DEV_EXT *ext) {
         return;
     }
     unsigned cnt = nvt_peek_counter(peek);
-    if (cnt == ext->last_counter) return;
+    unsigned ptype = nvt_peek_type(peek);
+    if (cnt == ext->last_counter) {
+        /* A duplicate-counter IRQ can still mean the controller is waiting for
+         * the event buffer to be consumed.  Drain one full frame per counter
+         * (and discard it) instead of leaving the shared GSIV 240 line latched. */
+        if (!ext->dup_drained) {
+            if (nvt_read_frame(&ext->chip, ext->frame_buf) == 0) {
+                ext->dup_drained = TRUE;
+                ext->dup_drained_count++;
+            } else {
+                __atomic_fetch_add(&ext->spi_err_count, 1U, __ATOMIC_RELAXED);
+            }
+        }
+        return;
+    }
+    ext->dup_drained = FALSE;
+    if (ptype != 2U && ptype != 4U) {
+        ext->last_counter = cnt;
+        return;
+    }
     if (nvt_read_frame(&ext->chip, ext->frame_buf) != 0) {
         __atomic_fetch_add(&ext->spi_err_count, 1U, __ATOMIC_RELAXED);
         return;
@@ -391,6 +484,7 @@ static VOID NvtReadFrame(NVT_DEV_EXT *ext) {
     if (!nvt_frame_header_valid(ext->frame_buf)) return;
     ext->consec_err = 0U;
     ext->last_counter = cnt;
+    ext->dozed = FALSE; /* any frame means the controller is awake */
     __atomic_fetch_add(&ext->frame_count, 1U, __ATOMIC_RELAXED);
 
     /* Match xiaomi-sheng-thp: drop non-2/4 frames and 0x1d stylus-header frames */
@@ -468,6 +562,17 @@ static VOID NvtReadFrame(NVT_DEV_EXT *ext) {
         ext->diag_frames++;
     }
     if (n < 0) return;
+    if (n > 0) {
+        ext->touch_seen = TRUE;
+        ext->idle_frames = 0U;
+        ext->dozed = FALSE;
+    } else if (!NvtHasHeldContacts(ext)) {
+        /* All slots are released: count no-contact frames and command doze
+         * after NVT_IDLE_DOZE_FRAMES (~1 s at 121 fps). */
+        NvtIdleDozeTick(ext);
+    } else {
+        ext->idle_frames = 0U;
+    }
     if (n > (int)NVT_MAX_REPORT_CONTACTS) n = (int)NVT_MAX_REPORT_CONTACTS;
 
     /* Build WHLK-compliant parallel report: active contacts (Tip=1) + lifted previous contacts (Tip=0) */
@@ -719,6 +824,10 @@ static VOID NTAPI NvtWatchdogThread(PVOID Context) {
     LARGE_INTEGER interval;
     interval.QuadPart = -20000000LL; /* 2-second zero-overhead GIC/TLMM/FW self-heal */
     ULONG last_irq = __atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED);
+    ULONG last_frame = __atomic_load_n(&ext->frame_count, __ATOMIC_RELAXED);
+    ULONG wd_irq_prev = last_irq;
+    ULONG wd_frame_prev = last_frame;
+    ULONG storm_ticks = 0U;
     ULONG idle_ticks = 0U;
     while (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0) {
         NTSTATUS wt = KeWaitForSingleObject(&ext->stop_ev, Executive, KernelMode, FALSE, &interval);
@@ -726,10 +835,37 @@ static VOID NTAPI NvtWatchdogThread(PVOID Context) {
             break;
         if (__atomic_load_n(&ext->in_d3, __ATOMIC_ACQUIRE) || !ext->tlmm_va || !ext->irq_obj) {
             last_irq = __atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED);
+            last_frame = __atomic_load_n(&ext->frame_count, __ATOMIC_RELAXED);
+            wd_irq_prev = last_irq;
+            wd_frame_prev = last_frame;
             idle_ticks = 0U;
             continue;
         }
         ULONG cur_irq = __atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED);
+        ULONG cur_frame = __atomic_load_n(&ext->frame_count, __ATOMIC_RELAXED);
+        ULONG irq_delta = cur_irq - wd_irq_prev;
+        ULONG frame_delta = cur_frame - wd_frame_prev;
+        if (irq_delta > NVT_IRQSTORM_IRQ_THRESHOLD && frame_delta < NVT_IRQSTORM_FRAME_THRESHOLD) {
+            if (++storm_ticks >= 2U) {
+                char line[160];
+                size_t pos = 0;
+                nvt_append_str(line, &pos, sizeof(line), "NvtIRQStorm irq_delta=");
+                nvt_append_i32(line, &pos, sizeof(line), (int)irq_delta);
+                nvt_append_str(line, &pos, sizeof(line), " frame_delta=");
+                nvt_append_i32(line, &pos, sizeof(line), (int)frame_delta);
+                nvt_append_str(line, &pos, sizeof(line), " -> mask/recover\r\n");
+                line[pos] = 0;
+                ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_touch.log", line);
+                sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_TOUCH_IRQ, 1, FALSE);
+                __atomic_store_n(&ext->wd_pending, 1, __ATOMIC_RELEASE);
+                KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
+                storm_ticks = 0U;
+            }
+        } else {
+            storm_ticks = 0U;
+        }
+        wd_irq_prev = cur_irq;
+        wd_frame_prev = cur_frame;
         uint32_t icfg = mmio_read32(ext->tlmm_va, TLMM_GPIO_INTR_CFG(SHENG_GPIO_TOUCH_IRQ));
         BOOLEAN irq_disarmed = ((icfg & 0xFFU) != 0x77U);
         uint32_t gic_en = 1U, gic_pend = 0U, gic_act = 0U;
@@ -746,7 +882,12 @@ static VOID NTAPI NvtWatchdogThread(PVOID Context) {
             __atomic_store_n(&ext->wd_pending, 1, __ATOMIC_RELEASE);
             KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
         }
+        if (++ext->wd_stats_ticks >= NVT_STATS_LOG_TICKS) {
+            ext->wd_stats_ticks = 0U;
+            NvtLogStats(ext);
+        }
         last_irq = cur_irq;
+        last_frame = cur_frame;
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -876,7 +1017,7 @@ static NTSTATUS NvtStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NVT_DEV_EXT *ex
         ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_touch.log", "NvtStart: FAIL load_firmware\r\n");
         return status;
     }
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_touch.log", "NvtStart v2.3.0.0: OK dedicated-input-thread + floor10 + per-axis-1Euro-rev-reset + WHLK-mm\r\n");
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_touch.log", "NvtStart v2.3.1.0: OK dedicated-input-thread + floor10 + per-axis-1Euro-rev-reset + WHLK-mm + idle-doze\r\n");
 
     KeInitializeDpc(&ext->irq_dpc, NvtIrqDpc, Dev);
     KeInitializeEvent(&ext->input_ev, SynchronizationEvent, FALSE);
